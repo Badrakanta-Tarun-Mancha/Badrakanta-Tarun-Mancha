@@ -39,7 +39,22 @@ if (CONFIGURED && window.supabase) {
   try { sb = window.supabase.createClient(String(CFG.SUPABASE_URL).trim(), String(CFG.SUPABASE_ANON_KEY).trim(), { auth: { flowType: 'implicit', detectSessionInUrl: true, persistSession: true, autoRefreshToken: true } }); }
   catch (e) { console.error(e); setTimeout(() => showFatal('Supabase কনফিগ ভুল: ' + e.message + ' — js/config.js-এর লাইন ৯ ও ১০ দেখুন'), 0); }
 }
+if (CONFIGURED && !sb && !window.supabase) {
+  /* অফলাইনে CDN-এর লাইব্রেরি না এলে: নেটওয়ার্ক-ব্যর্থ নকল ক্লায়েন্ট, যাতে ডেমো তথ্য না দেখিয়ে সংরক্ষিত তথ্য দেখানো যায় */
+  const fail = async () => ({ data: null, error: { message: 'Failed to fetch' } });
+  sb = {
+    auth: { getSession: async () => ({ data: { session: null } }), onAuthStateChange() { return { data: { subscription: { unsubscribe() {} } } }; }, signOut: fail, signUp: fail, signInWithPassword: fail, resetPasswordForEmail: fail, updateUser: fail },
+    rpc: fail,
+    from() { throw new Error('Failed to fetch'); }
+  };
+}
 const DEMO = !sb;
+/* অফলাইন ক্যাশ: শেষবার ইন্টারনেটে যা দেখা গেছে সেটাই ফোনে জমা থাকে */
+const oc = {
+  get(k) { try { return JSON.parse(localStorage.getItem('oc:' + k)); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem('oc:' + k, JSON.stringify(v)); } catch { /* জায়গা শেষ */ } }
+};
+const netFail = (e) => !navigator.onLine || /fetch|network|load failed/i.test(String((e && e.message) || e));
 const DEMO_MSG = 'এটি ডেমো মোড। js/config.js-এ Supabase-এর তথ্য বসালে এই কাজ চালু হবে।';
 
 const BLOOD = ['A+', 'A-', 'B+', 'B-', 'O+', 'O-', 'AB+', 'AB-'];
@@ -273,9 +288,12 @@ const clean = (s) => String(s || '').replace(/[,()%*\\"'`;]/g, ' ').trim().slice
 const API = {
   async settings() {
     if (DEMO) return {};
-    const { data, error } = await sb.from('site_settings').select('key,value');
-    if (error) throw error;
-    return Object.fromEntries((data || []).map((r) => [r.key, r.value]));
+    try {
+      const { data, error } = await sb.from('site_settings').select('key,value');
+      if (error) throw error;
+      const o = Object.fromEntries((data || []).map((r) => [r.key, r.value]));
+      oc.set('settings', o); return o;
+    } catch (e) { const c = oc.get('settings'); if (c && netFail(e)) return c; throw e; }
   },
   async saveSettings(obj) {
     if (DEMO) demoOnly();
@@ -285,11 +303,14 @@ const API = {
   },
   async payments(all = false) {
     if (DEMO) return DEMO_PAYMENTS;
-    let q = sb.from('payment_methods').select('*').order('sort_order');
-    if (!all) q = q.eq('active', true);
-    const { data, error } = await q;
-    if (error) throw error;
-    return data || [];
+    try {
+      let q = sb.from('payment_methods').select('*').order('sort_order');
+      if (!all) q = q.eq('active', true);
+      const { data, error } = await q;
+      if (error) throw error;
+      if (!all) oc.set('payments', data || []);
+      return data || [];
+    } catch (e) { const c = !all && oc.get('payments'); if (c && netFail(e)) return c; throw e; }
   },
   async savePayment(m) {
     if (DEMO) demoOnly();
@@ -306,11 +327,37 @@ const API = {
   },
   async notices(all = false) {
     if (DEMO) return DEMO_NOTICES;
-    let q = sb.from('notices').select('*').order('created_at', { ascending: false }).limit(all ? 100 : 50);
-    if (!all) q = q.gt('expires_at', new Date().toISOString());
-    const { data, error } = await q;
+    try {
+      let q = sb.from('notices').select('*').order('created_at', { ascending: false }).limit(all ? 100 : 50);
+      if (!all) q = q.gt('expires_at', new Date().toISOString());
+      const { data, error } = await q;
+      if (error) throw error;
+      if (!all) oc.set('notices', data || []);
+      return data || [];
+    } catch (e) {
+      const c = !all && oc.get('notices');
+      if (c && netFail(e)) return c.filter((n) => new Date(n.expires_at) > Date.now());
+      throw e;
+    }
+  },
+  async updateNotice(id, patch) {
+    if (DEMO) demoOnly();
+    const { data, error } = await sb.from('notices').update(patch).eq('id', id).select().single();
     if (error) throw error;
-    return data || [];
+    return data;
+  },
+  async syncOffline() {
+    if (DEMO || !navigator.onLine) return;
+    const last = oc.get('sync_t');
+    if (last && Date.now() - last < 10 * 60e3) return;
+    const rows = [];
+    for (let from = 0; from < 3000; from += 1000) {
+      const { data, error } = await sb.from('donors').select('id,name,blood_group,phone,district,area,last_donation').eq('status', 'approved').order('created_at', { ascending: false }).range(from, from + 999);
+      if (error) return;
+      rows.push(...(data || []));
+      if (!data || data.length < 1000) break;
+    }
+    oc.set('donors', rows); oc.set('sync_t', Date.now());
   },
   async createNotice(n) {
     if (DEMO) demoOnly();
@@ -358,10 +405,16 @@ const API = {
   async stats() {
     const by = {}; let total = 0;
     if (DEMO) { DEMO_DONORS.forEach((d) => { by[d.blood_group] = (by[d.blood_group] || 0) + 1; total++; }); return { total, by }; }
-    const { data, error } = await sb.rpc('donor_stats');
-    if (error) throw error;
-    (data || []).forEach((r) => { by[r.blood_group] = Number(r.total); total += Number(r.total); });
-    return { total, by };
+    try {
+      const { data, error } = await sb.rpc('donor_stats');
+      if (error) throw error;
+      (data || []).forEach((r) => { by[r.blood_group] = Number(r.total); total += Number(r.total); });
+      return { total, by };
+    } catch (e) {
+      const c = oc.get('donors');
+      if (c && netFail(e)) { c.forEach((d) => { by[d.blood_group] = (by[d.blood_group] || 0) + 1; total++; }); return { total, by }; }
+      throw e;
+    }
   },
   async search({ group, district, q, page }) {
     const from = page * PAGE;
@@ -371,17 +424,26 @@ const API = {
       rows = rows.sort((a, b) => (a.last_donation || '') < (b.last_donation || '') ? -1 : 1);
       return { rows: rows.slice(from, from + PAGE), total: rows.length };
     }
-    let query = sb.from('donors').select('id,name,blood_group,phone,district,area,last_donation', { count: 'exact' }).eq('status', 'approved');
-    if (group) query = query.eq('blood_group', group);
-    if (district) query = query.eq('district', district);
-    const t = clean(q);
-    if (t) query = query.or(`name.ilike.%${t}%,area.ilike.%${t}%`);
-    const { data, error, count } = await query
-      .order('last_donation', { ascending: true, nullsFirst: true })
-      .order('created_at', { ascending: false })
-      .range(from, from + PAGE - 1);
-    if (error) throw error;
-    return { rows: data || [], total: count ?? (data || []).length };
+    try {
+      let query = sb.from('donors').select('id,name,blood_group,phone,district,area,last_donation', { count: 'exact' }).eq('status', 'approved');
+      if (group) query = query.eq('blood_group', group);
+      if (district) query = query.eq('district', district);
+      const t = clean(q);
+      if (t) query = query.or(`name.ilike.%${t}%,area.ilike.%${t}%`);
+      const { data, error, count } = await query
+        .order('last_donation', { ascending: true, nullsFirst: true })
+        .order('created_at', { ascending: false })
+        .range(from, from + PAGE - 1);
+      if (error) throw error;
+      return { rows: data || [], total: count ?? (data || []).length };
+    } catch (e) {
+      const c = oc.get('donors');
+      if (!(c && netFail(e))) throw e;
+      const t = String(q || '').trim();
+      let rows = c.filter((d) => (!group || d.blood_group === group) && (!district || d.district === district) && (!t || (d.name || '').includes(t) || (d.area || '').includes(t)));
+      rows = rows.sort((a, b) => (a.last_donation || '') < (b.last_donation || '') ? -1 : 1);
+      return { rows: rows.slice(from, from + PAGE), total: rows.length };
+    }
   },
   async adminList({ status, q, page, size = 20 }) {
     if (DEMO) demoOnly();
@@ -733,6 +795,7 @@ function noticeCard(n, o = {}) {
     <div class="n-body">${paragraphs(n.body)}</div>
     <div class="n-foot"><span class="tag ${expired ? 'rest' : 'ready'}">${expired ? 'মেয়াদ শেষ' : relLeft(n.expires_at)}</span>
       ${o.views != null ? `<span class="muted views">${icon('eye')} ${bn(o.views)} জন দেখেছেন</span>` : ''}
+      ${o.del ? `<button class="btn btn-ghost btn-sm" data-edit="${esc(n.id)}" type="button">${icon('edit')} সম্পাদনা</button>` : ''}
       ${o.del ? `<button class="btn btn-danger btn-sm" data-del="${esc(n.id)}" type="button">${icon('trash')} মুছুন</button>` : ''}</div>
   </article>`;
 }
@@ -1145,17 +1208,34 @@ async function tabStats(el) {
 
 async function tabNotices(el) {
   el.innerHTML = `<form id="nForm" class="glass form-card" novalidate>
-    <h2>নতুন নোটিশ প্রকাশ করুন</h2>
+    <h2 id="nHead">নতুন নোটিশ প্রকাশ করুন</h2>
     <div class="field"><label for="n-title">শিরোনাম</label><input id="n-title" name="title" maxlength="120" required placeholder="যেমন: রক্তদান কর্মসূচি"></div>
     <div class="field"><label for="n-body">বিস্তারিত</label><textarea id="n-body" name="body" maxlength="3000" required placeholder="নোটিশের লেখা"></textarea></div>
     <div class="field"><label for="n-dur">নোটিশ কতক্ষণ থাকবে</label><select id="n-dur" name="dur">${NOTICE_DURATIONS.map(([h, l]) => `<option value="${h}">${l}</option>`).join('')}</select></div>
     <p class="form-msg" id="nMsg" role="alert"></p>
-    <div class="actions"><button class="btn btn-primary" type="submit">${icon('bell')} প্রকাশ করুন</button></div></form>
+    <div class="actions"><button class="btn btn-primary" type="submit" id="nSave">${icon('bell')} প্রকাশ করুন</button><button class="btn btn-ghost" type="button" id="nCancel" hidden>বাতিল</button></div></form>
     <div class="sec-block"><h2>সব নোটিশ</h2><div id="nList" class="cards cards-notice"><div class="skel"></div></div></div>`;
   const box = $('#nList', el);
+  let cur = [], editing = null;
+  const form = $('#nForm', el), durSel = $('#n-dur', el);
+  function setEditing(n) {
+    editing = n ? n.id : null;
+    $('#nHead', el).textContent = n ? 'নোটিশ সম্পাদনা করুন' : 'নতুন নোটিশ প্রকাশ করুন';
+    $('#nSave', el).lastChild.textContent = n ? ' সংরক্ষণ করুন' : ' প্রকাশ করুন';
+    $('#nCancel', el).hidden = !n;
+    const keep = durSel.querySelector('[value="keep"]'); if (keep) keep.remove();
+    if (n) {
+      durSel.insertAdjacentHTML('afterbegin', '<option value="keep">মেয়াদ বদলাবেন না</option>');
+      durSel.value = 'keep';
+      $('#n-title', el).value = n.title; $('#n-body', el).value = n.body;
+      form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else { form.reset(); durSel.value = String(NOTICE_DURATIONS[0][0]); }
+  }
+  $('#nCancel', el).addEventListener('click', () => setEditing(null));
   async function load() {
     try {
       const [list, counts] = await Promise.all([API.notices(true), API.noticeViewCounts().catch(() => ({}))]);
+      cur = list;
       box.innerHTML = list.length ? list.map((n) => noticeCard(n, { del: true, views: counts[n.id] || 0 })).join('') : '<p class="muted">এখনও কোনো নোটিশ দেওয়া হয়নি।</p>';
     } catch (e) { box.innerHTML = `<div class="note bad">${icon('alert')}<span>${esc(errMsg(e))}</span></div>`; }
   }
@@ -1168,12 +1248,20 @@ async function tabNotices(el) {
     const hours = Number(f.get('dur')) || 24;
     const btn = $('button[type="submit"]', e.target); setBusy(btn, true);
     try {
+      if (editing) {
+        const patch = { title, body };
+        if (f.get('dur') !== 'keep') patch.expires_at = new Date(Date.now() + hours * 3600e3).toISOString();
+        await API.updateNotice(editing, patch);
+        setEditing(null); toast('নোটিশ হালনাগাদ হয়েছে।', 'success'); load(); return;
+      }
       await API.createNotice({ title, body, expires_at: new Date(Date.now() + hours * 3600e3).toISOString(), author_name: (S.donor && S.donor.name) || ROLE_BN[S.role] });
       e.target.reset(); toast('নোটিশ প্রকাশিত হয়েছে।', 'success'); load();
     } catch (er) { msg.textContent = errMsg(er); }
     finally { setBusy(btn, false); }
   });
   box.addEventListener('click', async (e) => {
+    const ed = e.target.closest('[data-edit]');
+    if (ed) { const n = cur.find((x) => String(x.id) === ed.dataset.edit); if (n) setEditing(n); return; }
     const b = e.target.closest('[data-del]'); if (!b) return;
     if (!(await confirmBox('এই নোটিশটি মুছে ফেলা হবে। নিশ্চিত?', 'মুছুন'))) return;
     try { await API.deleteNotice(b.dataset.del); toast('নোটিশ মুছে ফেলা হয়েছে।', 'success'); load(); }
@@ -1339,6 +1427,12 @@ async function boot() {
     bar.hidden = false;
     bar.innerHTML = '<b>ডেমো মোড</b> — নমুনা তথ্য দেখানো হচ্ছে। js/config.js-এ Supabase-এর তথ্য বসালে আসল সাইট চালু হবে।';
   }
+  const offBar = document.createElement('div');
+  offBar.className = 'off-bar'; offBar.hidden = navigator.onLine;
+  offBar.textContent = 'আপনি অফলাইনে আছেন — শেষবার সংরক্ষিত রক্তদাতা তালিকা, নোটিশ ও তথ্য দেখানো হচ্ছে। নতুন তথ্য যোগ বা সম্পাদনা ইন্টারনেট ছাড়া হবে না।';
+  document.body.prepend(offBar);
+  window.addEventListener('offline', () => { offBar.hidden = false; });
+  window.addEventListener('online', () => { offBar.hidden = true; API.syncOffline().catch(() => {}); });
   if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) {
     window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
   }
@@ -1347,6 +1441,7 @@ async function boot() {
   const authDone = initAuth();
   S.authReady = authDone;
   API.recordVisit().catch(() => {});
+  API.syncOffline().catch(() => {});
   if (LANDING) {
     await Promise.race([authDone, new Promise((r) => setTimeout(r, 8000))]);
     const target = LANDING.error ? '#/auth-error?c=' + encodeURIComponent(LANDING.error) : LANDING.type === 'recovery' ? '#/reset' : '#/verified';
