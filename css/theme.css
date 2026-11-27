@@ -178,3 +178,7 @@ input:focus, select:focus, textarea:focus { outline: none; box-shadow: var(--sin
 .bar:hover i { background: var(--teal); }
 
 @media (max-width: 640px) { .filters { top: calc(72px + env(safe-area-inset-top)); } }
+
+/* ---------- অফলাইন বার ---------- */
+.off-bar { position: sticky; top: 0; z-index: 90; padding: 8px 14px; text-align: center; font-size: .85rem; font-weight: 600; background: linear-gradient(90deg, var(--blood-d), #7a4a10); color: #fff; }
+.off-bar[hidden] { display: none; }
