@@ -80,7 +80,12 @@ const DEFAULTS = {
   dev_phone: '01XXXXXXXXX',
   dev_facebook: '',
   donation_note: 'আপনার দেওয়া অর্থ সংগঠনের মানবিক কাজ, যেমন রক্তদান কর্মসূচি ও সচেতনতামূলক উদ্যোগে ব্যয় হবে।',
-  auto_approve: 'false'
+  auto_approve: 'false',
+  dev_photo: '',
+  feat_notices: '1',
+  feat_gallery: '0',
+  feat_committee: '0',
+  feat_donate: '0'
 };
 
 const SETTING_FIELDS = [
@@ -150,6 +155,8 @@ const ICONS = {
   phone2: '<rect x="5" y="2" width="14" height="20" rx="2" ry="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
   arrow: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>',
   bell: '<path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/>',
+  share: '<circle cx="18" cy="5" r="3"/><circle cx="6" cy="12" r="3"/><circle cx="18" cy="19" r="3"/><path d="M8.6 13.5l6.8 4M15.4 6.5l-6.8 4"/>',
   eye: '<path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/>',
   chart: '<line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/>',
   alert: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>'
@@ -261,6 +268,55 @@ function confirmBox(message, okLabel = 'নিশ্চিত') {
 /* ---------------------------------------------------------------- স্টেট */
 const S = { user: null, role: 'anon', donor: null, settings: { ...DEFAULTS }, installEvt: null };
 
+/* ---------------------------------------------------------------- ফিচার সুইচ ও ছবি */
+const feat = (k) => S.settings['feat_' + k] === '1';
+const GATED = ['notices', 'gallery', 'committee', 'donate'];
+const FEAT_BN = { notices: 'নোটিশ বোর্ড', gallery: 'গ্যালারি', committee: 'কমিটি', donate: 'ডোনেশন' };
+if (DEMO) ['gallery', 'committee', 'donate'].forEach((k) => { S.settings['feat_' + k] = '1'; });
+
+const newId = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
+const mediaUrl = (p) => !p ? '' : /^https?:/.test(p) ? p : String(CFG.SUPABASE_URL || '').replace(/\/$/, '') + '/storage/v1/object/public/media/' + String(p).split('/').map(encodeURIComponent).join('/');
+const fmtSize = (b) => b >= 1048576 ? bn((b / 1048576).toFixed(1)) + ' MB' : bn(Math.max(1, Math.round(b / 1024))) + ' KB';
+
+/* ছবি আপলোডের আগেই ব্রাউজারে ছোট করা: মাপ কমে, কিন্তু চোখে প্রায় একই থাকে।
+   আগে WebP-তে ধাপে ধাপে মান কমিয়ে লক্ষ্য-আকারে আনা হয়; মান একটা সীমার নিচে নামানো হয় না। */
+async function compressImage(file, o = {}) {
+  const max = o.max || 1280, targetKB = o.targetKB || 200, qMax = o.q || 0.86, qMin = o.qMin || 0.66, minEdge = o.minEdge || Math.round(max * 0.75);
+  if (!file || !/^image\//.test(file.type)) throw new Error('ছবির ফাইল বেছে নিন (JPG, PNG বা WebP)।');
+  let bmp;
+  try { bmp = await createImageBitmap(file, { imageOrientation: 'from-image' }); }
+  catch { throw new Error('এই ছবিটি খোলা যায়নি। অন্য ছবি চেষ্টা করুন।'); }
+  const draw = (edge) => {
+    const k = Math.min(1, edge / Math.max(bmp.width, bmp.height));
+    const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
+    const c = document.createElement('canvas'); c.width = w; c.height = h;
+    const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.fillStyle = '#fff'; x.fillRect(0, 0, w, h); x.drawImage(bmp, 0, 0, w, h);
+    return c;
+  };
+  const enc = (c, type, q) => new Promise((res) => c.toBlob(res, type, q));
+  let best = null;
+  for (let edge = max; edge >= minEdge; edge = Math.round(edge * 0.88)) {
+    const c = draw(edge);
+    for (let q = qMax; q >= qMin - 0.001; q -= 0.06) {
+      let b = await enc(c, 'image/webp', q);
+      if (!b || b.type !== 'image/webp') b = await enc(c, 'image/jpeg', q);
+      if (!b) throw new Error('ছবি ছোট করা যায়নি।');
+      best = { blob: b, w: c.width, h: c.height };
+      if (b.size <= targetKB * 1024) { bmp.close && bmp.close(); return { ...best, before: file.size }; }
+    }
+  }
+  bmp.close && bmp.close();
+  return { ...best, before: file.size };
+}
+
+function avatarHTML(photo, name, cls = '') {
+  const n = String(name || '?').trim();
+  const url = mediaUrl(photo);
+  return `<div class="m-av ${cls} c${n.charCodeAt(0) % 4}">${url ? `<img src="${esc(url)}" alt="${esc(n)}" loading="lazy" onerror="this.remove()">` : ''}<span>${esc(n.charAt(0))}</span></div>`;
+}
+const CAT_BN = { advisor: 'উপদেষ্টা পরিষদ', executive: 'কার্যনির্বাহী কমিটি', member: 'সদস্যবৃন্দ' };
+const CAT_ORDER = ['advisor', 'executive', 'member'];
+
 /* ---------------------------------------------------------------- ডেমো ডেটা */
 const ago = (n) => { const d = new Date(); d.setDate(d.getDate() - n); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
 const DEMO_DONORS = [
@@ -274,6 +330,22 @@ const DEMO_DONORS = [
 const DEMO_NOTICES = [
   { id: 'n1', title: 'রক্তদান কর্মসূচি', body: 'এই শুক্রবার সকাল ১০টা থেকে বিকাল ৪টা পর্যন্ত স্কুল মাঠে রক্তদান কর্মসূচি। সবাইকে আন্তরিক আমন্ত্রণ।', author_name: 'অ্যাডমিন', author_role: 'admin', created_at: new Date(Date.now() - 3600e3).toISOString(), expires_at: new Date(Date.now() + 2 * 86400e3).toISOString() },
   { id: 'n2', title: 'জরুরি: ও নেগেটিভ রক্ত দরকার', body: 'সদর হাসপাতালে একজন রোগীর জন্য জরুরি ভিত্তিতে ও নেগেটিভ রক্ত প্রয়োজন।', author_name: 'ডেভেলপার', author_role: 'developer', created_at: new Date(Date.now() - 7200e3).toISOString(), expires_at: new Date(Date.now() + 20 * 3600e3).toISOString() }
+];
+const DEMO_MEMBERS = [
+  { id: 'm1', name: 'নাম এখানে', position: 'প্রধান উপদেষ্টা', category: 'advisor', photo: null, sort_order: 1, active: true },
+  { id: 'm2', name: 'নাম এখানে', position: 'সভাপতি', category: 'executive', photo: null, sort_order: 2, active: true },
+  { id: 'm3', name: 'নাম এখানে', position: 'সাধারণ সম্পাদক', category: 'executive', photo: null, sort_order: 3, active: true },
+  { id: 'm4', name: 'নাম এখানে', position: 'কোষাধ্যক্ষ', category: 'executive', photo: null, sort_order: 4, active: true },
+  { id: 'm5', name: 'নাম এখানে', position: 'রক্তদান সম্পাদক', category: 'executive', photo: null, sort_order: 5, active: true },
+  { id: 'm6', name: 'নাম এখানে', position: 'সদস্য', category: 'member', photo: null, sort_order: 6, active: true }
+];
+const DEMO_POSTS = [
+  { id: 'g1', caption: 'রক্তদান কর্মসূচিতে অংশ নেওয়া সবাইকে ধন্যবাদ। আপনাদের একফোঁটা রক্ত একটি প্রাণ বাঁচায়।', image: null, author_name: 'অ্যাডমিন', created_at: new Date(Date.now() - 7200e3).toISOString(), like_count: 14, comment_count: 2, liked: false },
+  { id: 'g2', caption: 'সচেতনতা কর্মসূচির কিছু মুহূর্ত।', image: null, author_name: 'অ্যাডমিন', created_at: new Date(Date.now() - 86400e3).toISOString(), like_count: 8, comment_count: 0, liked: false }
+];
+const DEMO_COMMENTS = [
+  { id: 'c1', user_id: 'x', user_name: 'রাকিব হাসান', body: 'অসাধারণ উদ্যোগ! এগিয়ে যান।', created_at: new Date(Date.now() - 3600e3).toISOString() },
+  { id: 'c2', user_id: 'y', user_name: 'তানজিলা আক্তার', body: 'পরের বার আমিও থাকব।', created_at: new Date(Date.now() - 1800e3).toISOString() }
 ];
 const DEMO_PAYMENTS = [
   { id: 'p1', name: 'বিকাশ', kind: 'bkash', number: '01XXXXXXXXX', account_type: 'পার্সোনাল' },
@@ -368,6 +440,95 @@ const API = {
   async deleteNotice(id) {
     if (DEMO) demoOnly();
     const { error } = await sb.from('notices').delete().eq('id', id);
+    if (error) throw error;
+  },
+  /* ---- সংগঠনের অংশ: কমিটি, গ্যালারি, ছবি ---- */
+  async members(all = false) {
+    if (DEMO) return DEMO_MEMBERS;
+    let q = sb.from('members').select('*').order('sort_order').order('created_at');
+    if (!all) q = q.eq('active', true);
+    const { data, error } = await q;
+    if (error) throw error;
+    return data || [];
+  },
+  async saveMember(m) {
+    if (DEMO) demoOnly();
+    const row = { name: m.name, position: m.position, category: m.category, photo: m.photo || null, sort_order: m.sort_order, active: m.active };
+    const q = m.id ? sb.from('members').update(row).eq('id', m.id) : sb.from('members').insert(row);
+    const { data, error } = await q.select().single();
+    if (error) throw error;
+    return data;
+  },
+  async deleteMember(m) {
+    if (DEMO) demoOnly();
+    const { error } = await sb.from('members').delete().eq('id', m.id);
+    if (error) throw error;
+    if (m.photo) API.removeMedia(m.photo).catch(() => {});
+  },
+  async uploadMedia(path, blob) {
+    if (DEMO) demoOnly();
+    const { error } = await sb.storage.from('media').upload(path, blob, { contentType: blob.type, cacheControl: '31536000', upsert: false });
+    if (error) throw error;
+    return path;
+  },
+  async removeMedia(path) {
+    if (DEMO || !path) return;
+    await sb.storage.from('media').remove([path]);
+  },
+  async siteCounts() {
+    if (DEMO) return { donors: DEMO_DONORS.length, members: DEMO_MEMBERS.length, posts: DEMO_POSTS.length };
+    const { data, error } = await sb.rpc('site_counts');
+    if (error) throw error;
+    return data || {};
+  },
+  async feed({ before, limit = 8, post } = {}) {
+    if (DEMO) return post ? DEMO_POSTS.filter((x) => x.id === post) : DEMO_POSTS;
+    const { data, error } = await sb.rpc('gallery_feed', { p_before: before || null, p_limit: limit, p_post: post || null });
+    if (error) throw error;
+    return data || [];
+  },
+  async createPost(blob, caption) {
+    const path = 'gallery/' + newId() + (blob.type === 'image/webp' ? '.webp' : '.jpg');
+    await API.uploadMedia(path, blob);
+    try {
+      const { data, error } = await sb.from('posts').insert({ caption, image: path }).select().single();
+      if (error) throw error;
+      return data;
+    } catch (e) { API.removeMedia(path).catch(() => {}); throw e; }
+  },
+  async deletePost(p) {
+    if (DEMO) demoOnly();
+    const { error } = await sb.from('posts').delete().eq('id', p.id);
+    if (error) throw error;
+    API.removeMedia(p.image).catch(() => {});
+  },
+  async toggleLike(id) {
+    if (DEMO) demoOnly();
+    const { data, error } = await sb.rpc('toggle_like', { p_post: id });
+    if (error) throw error;
+    return data;
+  },
+  async likers(id) {
+    if (DEMO) return [];
+    const { data, error } = await sb.rpc('post_likers', { p_post: id });
+    if (error) throw error;
+    return (data || []).map((r) => (typeof r === 'string' ? r : r.name));
+  },
+  async comments(id) {
+    if (DEMO) return DEMO_COMMENTS;
+    const { data, error } = await sb.from('post_comments').select('id,user_id,user_name,body,created_at').eq('post_id', id).order('created_at').limit(200);
+    if (error) throw error;
+    return data || [];
+  },
+  async addComment(id, body) {
+    if (DEMO) demoOnly();
+    const { data, error } = await sb.rpc('add_comment', { p_post: id, p_body: body });
+    if (error) throw error;
+    return data;
+  },
+  async deleteComment(id) {
+    if (DEMO) demoOnly();
+    const { error } = await sb.from('post_comments').delete().eq('id', id);
     if (error) throw error;
   },
   async deleteUser(id) {
@@ -508,10 +669,12 @@ const toggleTheme = () => applyTheme(document.documentElement.dataset.theme === 
 
 /* ---------------------------------------------------------------- নেভিগেশন */
 function navItems() {
-  const items = [
+  const all = [
     ['', 'হোম', 'home'], ['search', 'রক্তদাতা খুঁজুন', 'search'], ['register', 'রক্তদাতা হোন', 'user-plus'],
+    ['gallery', 'গ্যালারি', 'image'], ['committee', 'কমিটি', 'users'],
     ['notices', 'নোটিশ বোর্ড', 'bell'], ['donate', 'ডোনেশন', 'heart'], ['about', 'আমাদের সম্পর্কে', 'info'], ['developer', 'ডেভেলপার পরিচিতি', 'code']
   ];
+  const items = all.filter(([p]) => !GATED.includes(p) || feat(p));
   if (S.user) {
     items.push(['dashboard', PANEL_BN[S.role] || PANEL_BN.donor, 'user']);
   } else items.push(['login', 'লগইন', 'log-in']);
@@ -521,7 +684,11 @@ function renderNav(active = currentPath()) {
   $('#drawerLinks').innerHTML = '<button class="install-row js-install" type="button" style="--i:0"></button>' + navItems().map(([p, l, ic], i) =>
     `<a href="#/${p}" style="--i:${i}" class="${p === active ? 'on' : ''}">${icon(ic)}<span>${l}</span></a>`).join('') +
     (S.user ? `<a href="#/" data-logout style="--i:9">${icon('log-out')}<span>লগআউট</span></a>` : '');
-  const bottom = [['', 'হোম', 'home'], ['search', 'খুঁজুন', 'search'], ['register', 'রক্তদাতা হোন', 'user-plus'], ['notices', 'নোটিশ', 'bell'], ['donate', 'ডোনেশন', 'heart']];
+  const pool = [['', 'হোম', 'home'], ['search', 'খুঁজুন', 'search'], ['gallery', 'গ্যালারি', 'image'], ['committee', 'কমিটি', 'users'], ['notices', 'নোটিশ', 'bell'], ['register', 'রক্তদাতা হোন', 'user-plus'], ['donate', 'ডোনেশন', 'heart']];
+  const bottom = pool.filter(([p]) => !GATED.includes(p) || feat(p)).slice(0, 5);
+  const fl = $('.foot-links');
+  if (fl) fl.innerHTML = [['search', 'রক্তদাতা খুঁজুন'], ['register', 'রক্তদাতা হোন'], ['gallery', 'গ্যালারি'], ['committee', 'কমিটি'], ['notices', 'নোটিশ বোর্ড'], ['donate', 'ডোনেশন'], ['about', 'আমাদের সম্পর্কে'], ['developer', 'ডেভেলপার']]
+    .filter(([p]) => !GATED.includes(p) || feat(p)).map(([p, l]) => `<a href="#/${p}">${l}</a>`).join('');
   $('#bottomNav').innerHTML = bottom.map(([p, l, ic]) => `<a href="#/${p}" class="${p === active ? 'on' : ''}">${icon(ic)}<span>${l}</span></a>`).join('');
   updateInstallUI();
 }
@@ -631,13 +798,19 @@ async function route() {
   const view = routes[path] || viewNotFound;
   setDrawer(false);
   renderNav(path);
+  const gk = GATED.includes(path) ? path : null;
+  if (gk && !feat(gk) && !isAdminRole(S.role)) {
+    app.innerHTML = `<section class="container narrow"><div class="glass form-card" style="text-align:center">${bigIcon('clock')}<h1 class="page-title">${FEAT_BN[gk]} এখনো চালু হয়নি</h1><p class="muted">এই অংশটি শিগগিরই আসছে। অন্য অংশ ঘুরে দেখুন।</p><a class="btn btn-primary" href="#/">${icon('home')} হোমে ফিরুন</a></div></section>`;
+    document.title = FEAT_BN[gk] + ' · ' + S.settings.org_name; window.scrollTo(0, 0); return;
+  }
   try { await view(app, params, alive); }
   catch (e) { if (alive()) app.innerHTML = `<section class="container narrow"><div class="glass form-card"><h1 class="page-title">কিছু একটা ভুল হয়েছে</h1><p class="muted">${esc(errMsg(e))}</p><a class="btn btn-primary" href="#/">হোমে ফিরুন</a></div></section>`; }
   if (!alive()) return;
+  if (gk && !feat(gk)) app.insertAdjacentHTML('afterbegin', `<div class="container"><div class="note warn off-note">${icon('alert')}<span><b>${FEAT_BN[gk]}</b> এখনো সাধারণ মানুষের জন্য বন্ধ — শুধু আপনি দেখছেন। ডেভেলপার প্যানেলের “সাইট নিয়ন্ত্রণ” থেকে চালু করা যায়।</span></div></div>`);
   app.classList.remove('page-in'); void app.offsetWidth; app.classList.add('page-in');
   window.scrollTo(0, 0);
   updateInstallUI();
-  const titles = { verified: 'ইমেইল যাচাই', reset: 'নতুন পাসওয়ার্ড', 'auth-error': 'লিংকে সমস্যা', notices: 'নোটিশ বোর্ড', search: 'রক্তদাতা খুঁজুন', register: 'রক্তদাতা হোন', donate: 'ডোনেশন', about: 'আমাদের সম্পর্কে', developer: 'ডেভেলপার পরিচিতি', login: 'লগইন', dashboard: 'ড্যাশবোর্ড' };
+  const titles = { verified: 'ইমেইল যাচাই', reset: 'নতুন পাসওয়ার্ড', 'auth-error': 'লিংকে সমস্যা', notices: 'নোটিশ বোর্ড', gallery: 'গ্যালারি', committee: 'কমিটি', search: 'রক্তদাতা খুঁজুন', register: 'রক্তদাতা হোন', donate: 'ডোনেশন', about: 'আমাদের সম্পর্কে', developer: 'ডেভেলপার পরিচিতি', login: 'লগইন', dashboard: 'ড্যাশবোর্ড' };
   document.title = (titles[path] ? titles[path] + ' · ' : '') + S.settings.org_name;
 }
 
@@ -709,11 +882,20 @@ function demoCard(title) {
 /* ---------------------------------------------------------------- হোম */
 routes[''] = async (app, p, alive) => {
   const s = S.settings;
+  const about1 = String(s.about_text || '').split(/\n\s*\n/)[0] || '';
+  const offer = [
+    ['search', 'droplet', 'রক্তদাতা খুঁজুন', 'ব্লাড গ্রুপ ও এলাকা অনুযায়ী, বিনা খরচে।'],
+    ['register', 'user-plus', 'রক্তদাতা হোন', 'নাম লিখিয়ে অন্যের জীবন বাঁচাতে পাশে থাকুন।']
+  ];
+  if (feat('gallery')) offer.push(['gallery', 'image', 'কার্যক্রমের গ্যালারি', 'আমাদের কর্মসূচির ছবি ও মুহূর্ত।']);
+  if (feat('committee')) offer.push(['committee', 'users', 'আমাদের কমিটি', 'কে কোন দায়িত্বে আছেন, জানুন।']);
+  if (feat('notices')) offer.push(['notices', 'bell', 'নোটিশ বোর্ড', 'সংগঠনের ঘোষণা ও জরুরি বার্তা।']);
+  if (feat('donate')) offer.push(['donate', 'heart', 'ডোনেশন', 'মানবিক কাজে পাশে দাঁড়ান।']);
   app.innerHTML = `
   <section class="container hero"><div class="hero-card glass">
     <div class="hero-mark"><img class="logo-light" src="assets/logo-mark.png" alt="${esc(s.org_name)} লোগো"><img class="logo-dark" src="assets/logo-mark-dark.png" alt="${esc(s.org_name)} লোগো"></div>
-    <span class="eyebrow">${esc(s.org_name)}</span>
-    <h1>রক্ত দিন, <span class="grad">জীবন বাঁচান</span></h1>
+    <span class="eyebrow">অরাজনৈতিক · শিক্ষার্থী সংগঠন</span>
+    <h1>তরুণদের হাতে গড়া,<br><span class="grad">মানুষের পাশে</span></h1>
     <p class="lead">${esc(s.tagline)}</p>
     <div class="cta">
       <a class="btn btn-primary" href="#/search">${icon('search')} রক্তদাতা খুঁজুন</a>
@@ -721,16 +903,30 @@ routes[''] = async (app, p, alive) => {
     </div>
   </div></section>
 
+  <section class="container"><div class="stats" id="homeStats">
+    <div class="stat glass"><b id="statTotal">—</b><span>রক্তদাতা</span></div>
+    <div class="stat glass"><b>${bn(8)}</b><span>রক্তের গ্রুপ</span></div>
+    <div class="stat glass" id="statMembers" hidden><b>—</b><span>সদস্য</span></div>
+    <div class="stat glass" id="statPosts" hidden><b>—</b><span>কার্যক্রমের পোস্ট</span></div>
+  </div></section>
+
+  <section class="container"><h2 class="sec-title">আমাদের পরিচয়</h2>
+    <div class="glass about-snip"><p>${esc(about1)}</p><a class="btn btn-ghost btn-sm" href="#/about">আরও জানুন ${icon('arrow')}</a></div></section>
+
+  <section class="container"><h2 class="sec-title">আমরা কী করি</h2>
+    <div class="offer-grid">${offer.map(([path, ic, t, d]) => `<a class="offer glass" href="#/${path}"><span class="offer-ic">${icon(ic)}</span><b>${t}</b><small>${d}</small></a>`).join('')}</div></section>
+
   <section class="container" id="homeNotices" hidden><div class="between"><h2 class="sec-title" style="margin-bottom:0">${icon('bell')} নোটিশ বোর্ড</h2><a href="#/notices" class="btn btn-ghost btn-sm">সব দেখুন ${icon('arrow')}</a></div>
     <div class="cards cards-notice" id="hnList" style="margin-top:14px"></div></section>
 
+  <section class="container" id="homeGallery" hidden><div class="between"><h2 class="sec-title" style="margin-bottom:0">সর্বশেষ গ্যালারি</h2><a href="#/gallery" class="btn btn-ghost btn-sm">সব ছবি ${icon('arrow')}</a></div>
+    <div class="thumb-grid" id="hgList" style="margin-top:14px"></div></section>
+
+  <section class="container" id="homeCommittee" hidden><div class="between"><h2 class="sec-title" style="margin-bottom:0">আমাদের কমিটি</h2><a href="#/committee" class="btn btn-ghost btn-sm">সবাইকে দেখুন ${icon('arrow')}</a></div>
+    <div class="glass mem-strip" id="hcList" style="margin-top:14px"></div></section>
+
   <section class="container"><h2 class="sec-title">কোন গ্রুপের রক্ত প্রয়োজন?</h2>
     <div class="group-grid">${BLOOD.map((g) => `<a class="group-tile" href="#/search?group=${encodeURIComponent(g)}"><span class="drop"><span>${g}</span></span><small data-count="${esc(g)}">${BLOOD_BN[g]}</small></a>`).join('')}</div>
-    <div class="stats">
-      <div class="stat glass"><b id="statTotal">—</b><span>মোট রক্তদাতা</span></div>
-      <div class="stat glass"><b>${bn(8)}</b><span>রক্তের গ্রুপ</span></div>
-      <div class="stat glass"><b>ফ্রি</b><span>সম্পূর্ণ বিনামূল্যে</span></div>
-    </div>
   </section>
 
   <section class="container"><h2 class="sec-title">কীভাবে কাজ করে</h2>
@@ -748,12 +944,28 @@ routes[''] = async (app, p, alive) => {
     </div>
   </section>`;
   updateInstallUI();
-  API.notices(false).then((list) => {
+  if (feat('notices')) API.notices(false).then((list) => {
     if (!alive() || !list.length) return;
     const box = $('#homeNotices', app); if (!box) return;
     API.recordNoticeViews(list.slice(0, 3)).catch(() => {});
     $('#hnList', box).innerHTML = list.slice(0, 3).map((n) => noticeCard(n)).join('');
     box.hidden = false;
+  }).catch(() => {});
+  if (feat('gallery')) API.feed({ limit: 4 }).then((list) => {
+    if (!alive() || !list.length) return;
+    $('#hgList', app).innerHTML = list.map((g) => `<a class="thumb glass" href="#/gallery?post=${esc(g.id)}" aria-label="${esc(g.caption || 'ছবি')}">${g.image ? `<img src="${esc(mediaUrl(g.image))}" alt="${esc(g.caption || 'ছবি')}" loading="lazy" onerror="this.remove()">` : ''}<span class="thumb-cap">${esc((g.caption || '').slice(0, 46))}</span></a>`).join('');
+    $('#homeGallery', app).hidden = false;
+  }).catch(() => {});
+  if (feat('committee')) API.members(false).then((list) => {
+    if (!alive() || !list.length) return;
+    const top = list.slice().sort((a, b) => CAT_ORDER.indexOf(a.category) - CAT_ORDER.indexOf(b.category)).slice(0, 6);
+    $('#hcList', app).innerHTML = top.map((m) => `<div class="ms">${avatarHTML(m.photo, m.name)}<b>${esc(m.name)}</b><small>${esc(m.position || CAT_BN[m.category])}</small></div>`).join('');
+    $('#homeCommittee', app).hidden = false;
+  }).catch(() => {});
+  API.siteCounts().then((c) => {
+    if (!alive()) return;
+    if (c.members != null) { const el = $('#statMembers', app); el.querySelector('b').textContent = bn(c.members); el.hidden = false; }
+    if (c.posts != null) { const el = $('#statPosts', app); el.querySelector('b').textContent = bn(c.posts); el.hidden = false; }
   }).catch(() => {});
   try {
     const st = await API.stats();
@@ -1024,8 +1236,8 @@ routes.dashboard = async (app, params, alive) => {
   const pending = isMod ? await API.pendingCount() : 0; if (!alive()) return;
   const tabs = [['mine', 'আমার তথ্য', 'user']];
   if (isMod) tabs.push(['donors', 'রক্তদাতা তালিকা', 'droplet'], ['payments', 'ডোনেশন নম্বর', 'heart']);
-  if (isAdm) tabs.push(['notices', 'নোটিশ', 'bell'], ['stats', 'পরিসংখ্যান', 'chart'], ['settings', 'সাইটের লেখা', 'settings']);
-  if (isDev) tabs.push(['users', 'ব্যবহারকারী', 'users']);
+  if (isAdm) tabs.push(['notices', 'নোটিশ', 'bell'], ['gallery', 'গ্যালারি', 'image'], ['committee', 'কমিটি', 'users'], ['stats', 'পরিসংখ্যান', 'chart'], ['settings', 'সাইটের লেখা', 'settings']);
+  if (isDev) tabs.push(['features', 'সাইট নিয়ন্ত্রণ', 'shield'], ['users', 'ব্যবহারকারী', 'users']);
   const want = params.get('tab');
   const tab = tabs.some((t) => t[0] === want) ? want : (isMod ? 'donors' : 'mine');
   app.innerHTML = `<section class="container">
@@ -1042,6 +1254,9 @@ routes.dashboard = async (app, params, alive) => {
   else if (tab === 'payments') await tabPayments(body);
   else if (tab === 'notices') await tabNotices(body);
   else if (tab === 'stats') await tabStats(body);
+  else if (tab === 'gallery') await tabGallery(body);
+  else if (tab === 'committee') await tabCommittee(body);
+  else if (tab === 'features') await tabFeatures(body);
   else if (tab === 'users') await tabUsers(body);
   else if (tab === 'settings') await tabSettings(body);
 };
@@ -1270,6 +1485,163 @@ async function tabNotices(el) {
   load();
 }
 
+/* ---------------------------------------------------------------- ড্যাশবোর্ড: গ্যালারি, কমিটি, সাইট নিয়ন্ত্রণ */
+async function tabGallery(el) {
+  el.innerHTML = `<form id="gForm" class="glass form-card" novalidate>
+    <h2>নতুন পোস্ট</h2>
+    <p class="muted">ছবি বেছে নিলে নিজে থেকেই ছোট হয়ে যায় (চোখে প্রায় একই থাকে), তাই স্টোরেজ বাঁচে।</p>
+    <div class="field"><label for="g-file">ছবি</label><input id="g-file" type="file" accept="image/*"></div>
+    <div id="gPrev" class="up-prev" hidden></div>
+    <div class="field"><label for="g-cap">ক্যাপশন</label><textarea id="g-cap" maxlength="2000" placeholder="ছবির বিবরণ লিখুন"></textarea></div>
+    <p class="form-msg" id="gMsg" role="alert"></p>
+    <div class="actions"><button class="btn btn-primary" type="submit" id="gSave">${icon('image')} পোস্ট করুন</button></div></form>
+    <div class="sec-block"><h2>সব পোস্ট</h2><div id="gList" class="row-list"><div class="skel" style="height:70px"></div></div></div>`;
+  let packed = null;
+  const prev = $('#gPrev', el), msg = $('#gMsg', el);
+  $('#g-file', el).addEventListener('change', async (e) => {
+    packed = null; prev.hidden = true; msg.textContent = '';
+    const f = e.target.files[0]; if (!f) return;
+    prev.hidden = false; prev.innerHTML = '<span class="spinner"></span> ছবি ছোট করা হচ্ছে…';
+    try {
+      packed = await compressImage(f, { max: 1280, targetKB: 200 });
+      prev.innerHTML = `<img src="${URL.createObjectURL(packed.blob)}" alt="প্রিভিউ"><p>আসল: <b>${fmtSize(packed.before)}</b> → ছোট করা: <b>${fmtSize(packed.blob.size)}</b> (${bn(packed.w)}×${bn(packed.h)})</p>`;
+    } catch (er) { prev.hidden = true; msg.textContent = errMsg(er); }
+  });
+  const list = $('#gList', el);
+  async function load() {
+    try {
+      const r = await API.feed({ limit: 20 });
+      list.innerHTML = r.length ? r.map((g) => `<div class="row-card glass" data-id="${esc(g.id)}">
+        <div class="thumb-sm">${g.image ? `<img src="${esc(mediaUrl(g.image))}" alt="" loading="lazy">` : ''}</div>
+        <div class="rc-main"><b>${esc((g.caption || 'ক্যাপশন নেই').slice(0, 60))}</b><span>${relPast(g.created_at)} · ${bn(g.like_count || 0)} লাইক · ${bn(g.comment_count || 0)} কমেন্ট</span></div>
+        <div class="rc-act"><a class="btn btn-ghost btn-sm" href="#/gallery?post=${esc(g.id)}">দেখুন</a><button class="btn btn-danger btn-sm btn-icon" data-act="del" type="button" aria-label="মুছুন">${icon('trash')}</button></div></div>`).join('')
+        : '<p class="muted">এখনও কোনো পোস্ট নেই।</p>';
+      list._rows = r;
+    } catch (e) { list.innerHTML = `<div class="note bad">${icon('alert')}<span>${esc(errMsg(e))}</span></div>`; }
+  }
+  $('#gForm', el).addEventListener('submit', async (e) => {
+    e.preventDefault(); msg.textContent = '';
+    if (!packed) { msg.textContent = 'আগে একটি ছবি বেছে নিন।'; return; }
+    const btn = $('#gSave', el); setBusy(btn, true);
+    try {
+      await API.createPost(packed.blob, $('#g-cap', el).value.trim());
+      packed = null; e.target.reset(); prev.hidden = true; toast('পোস্ট প্রকাশিত হয়েছে।', 'success'); load();
+    } catch (er) { msg.textContent = errMsg(er); }
+    finally { setBusy(btn, false, `${icon('image')} পোস্ট করুন`); }
+  });
+  list.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act="del"]'); if (!b) return;
+    const g = (list._rows || []).find((x) => x.id === b.closest('.row-card').dataset.id); if (!g) return;
+    if (!(await confirmBox('এই পোস্টটি (ছবি, লাইক ও কমেন্টসহ) মুছে ফেলা হবে। নিশ্চিত?', 'মুছুন'))) return;
+    try { await API.deletePost(g); toast('মুছে ফেলা হয়েছে।', 'success'); load(); } catch (er) { toast(errMsg(er), 'error'); }
+  });
+  load();
+}
+
+async function tabCommittee(el) {
+  el.innerHTML = '<div class="skel" style="height:120px"></div>';
+  let rows = [];
+  const draw = async () => {
+    try { rows = await API.members(true); } catch (e) { el.innerHTML = `<div class="note bad">${icon('alert')}<span>${esc(errMsg(e))}</span></div>`; return; }
+    el.innerHTML = `<div class="sec-block" style="margin-top:0"><div class="between"><h2>কমিটি ও সদস্য</h2><button class="btn btn-primary btn-sm" id="addMem" type="button">${icon('plus')} নতুন যোগ করুন</button></div>
+      <p class="muted">ছবি, নাম ও পদ এখানে বদলালে কমিটির পেজে দেখা যাবে। সংখ্যা ছোট হলে আগে আসে।</p>
+      <div class="row-list" id="memList">${rows.map((m) => `<div class="row-card glass" data-id="${esc(m.id)}">${avatarHTML(m.photo, m.name, 'sm')}
+        <div class="rc-main"><b>${esc(m.name)}</b><span>${esc(m.position || '—')} · ${CAT_BN[m.category]}${m.active ? '' : ' · লুকানো'}</span></div>
+        <div class="rc-act"><button class="btn btn-ghost btn-sm btn-icon" data-act="edit" type="button" aria-label="সম্পাদনা">${icon('edit')}</button><button class="btn btn-danger btn-sm btn-icon" data-act="del" type="button" aria-label="মুছুন">${icon('trash')}</button></div></div>`).join('') || '<p class="muted">এখনও কেউ যোগ হয়নি।</p>'}</div></div>`;
+    $('#addMem', el).addEventListener('click', () => memModal(null));
+    $('#memList', el).addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-act]'); if (!b) return;
+      const m = rows.find((x) => x.id === b.closest('.row-card').dataset.id); if (!m) return;
+      if (b.dataset.act === 'edit') memModal(m);
+      else if (await confirmBox(`“${m.name}”-কে কমিটি থেকে মুছে ফেলা হবে। নিশ্চিত?`, 'মুছুন')) {
+        try { await API.deleteMember(m); toast('মুছে ফেলা হয়েছে।', 'success'); draw(); } catch (er) { toast(errMsg(er), 'error'); }
+      }
+    });
+  };
+  function memModal(m) {
+    let packed = null;
+    const sheet = openModal(`<h2>${m ? 'সম্পাদনা' : 'নতুন সদস্য'}</h2><form id="mmForm" novalidate>
+      <div class="field"><label>নাম</label><input name="name" maxlength="80" value="${esc(m ? m.name : '')}" required></div>
+      <div class="field"><label>পদ / দায়িত্ব</label><input name="position" maxlength="80" value="${esc(m ? m.position : '')}" placeholder="যেমন: সভাপতি, রক্তদান সম্পাদক"></div>
+      <div class="grid-2"><div class="field"><label>বিভাগ</label><select name="category">${CAT_ORDER.map((c) => `<option value="${c}" ${m && m.category === c ? 'selected' : ''}>${CAT_BN[c]}</option>`).join('')}</select></div>
+      <div class="field"><label>ক্রম (ছোট আগে)</label><input name="sort_order" type="number" min="0" max="9999" value="${m ? m.sort_order : 100}"></div></div>
+      <div class="field"><label>ছবি (ঐচ্ছিক)</label><input type="file" name="photo" accept="image/*"></div><div class="up-prev" id="mmPrev" hidden></div>
+      <label class="check"><input type="checkbox" name="active" ${!m || m.active ? 'checked' : ''}><span>কমিটির পেজে দেখান</span></label>
+      <p class="form-msg" id="mmMsg" role="alert"></p>
+      <div class="actions"><button class="btn btn-primary" type="submit">সংরক্ষণ করুন</button><button class="btn btn-ghost" type="button" data-close>বাতিল</button></div></form>`);
+    sheet.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) closeModal(); });
+    const prev = $('#mmPrev', sheet);
+    $('input[name="photo"]', sheet).addEventListener('change', async (e) => {
+      packed = null; prev.hidden = true; const f = e.target.files[0]; if (!f) return;
+      prev.hidden = false; prev.innerHTML = '<span class="spinner"></span> ছোট করা হচ্ছে…';
+      try { packed = await compressImage(f, { max: 600, targetKB: 60, minEdge: 420 }); prev.innerHTML = `<img src="${URL.createObjectURL(packed.blob)}" alt=""><p>${fmtSize(packed.before)} → <b>${fmtSize(packed.blob.size)}</b></p>`; }
+      catch (er) { prev.hidden = true; $('#mmMsg', sheet).textContent = errMsg(er); }
+    });
+    $('#mmForm', sheet).addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const f = new FormData(e.target), name = String(f.get('name') || '').trim();
+      if (name.length < 2) { $('#mmMsg', sheet).textContent = 'নাম লিখুন।'; return; }
+      const btn = $('button[type="submit"]', e.target); setBusy(btn, true);
+      try {
+        let photo = m ? m.photo : null, newPath = null;
+        if (packed) { newPath = 'members/' + newId() + (packed.blob.type === 'image/webp' ? '.webp' : '.jpg'); await API.uploadMedia(newPath, packed.blob); photo = newPath; }
+        try {
+          await API.saveMember({ id: m && m.id, name, position: String(f.get('position') || '').trim(), category: f.get('category'), sort_order: Number(f.get('sort_order')) || 100, active: f.get('active') === 'on', photo });
+        } catch (er) { if (newPath) API.removeMedia(newPath).catch(() => {}); throw er; }
+        if (newPath && m && m.photo) API.removeMedia(m.photo).catch(() => {});
+        closeModal(); toast('সংরক্ষিত হয়েছে।', 'success'); draw();
+      } catch (er) { $('#mmMsg', sheet).textContent = errMsg(er); setBusy(btn, false); }
+    });
+  }
+  draw();
+}
+
+async function tabFeatures(el) {
+  const s = S.settings;
+  el.innerHTML = `<div class="glass form-card"><h2>অংশ চালু / বন্ধ</h2>
+    <p class="muted">বন্ধ থাকলে সাধারণ মানুষ মেনুতে অংশটি দেখে না, সরাসরি লিংকে গেলেও খোলে না — ডাটাবেসও তথ্য দেয় না। অ্যাডমিন ও ডেভেলপার বন্ধ অবস্থাতেও দেখে পরীক্ষা করে নিতে পারেন।</p>
+    <div class="feat-list">${GATED.map((k) => `<label class="feat-row"><span><b>${FEAT_BN[k]}</b><small>${feat(k) ? 'এখন সবার জন্য চালু' : 'এখন বন্ধ (শুধু অ্যাডমিন/ডেভেলপার দেখছে)'}</small></span><input type="checkbox" data-feat="${k}" ${feat(k) ? 'checked' : ''}></label>`).join('')}</div></div>
+    <div class="glass form-card" style="margin-top:18px"><h2>ডেভেলপারের ছবি</h2>
+      <p class="muted">“ডেভেলপার পরিচিতি” পেজে দেখা যাবে।</p>
+      <div class="dev-photo-row">${avatarHTML(s.dev_photo, s.dev_name, 'lg')}<div style="flex:1"><input type="file" id="dpFile" accept="image/*"><div class="up-prev" id="dpPrev" hidden></div></div></div>
+      <p class="form-msg" id="dpMsg" role="alert"></p>
+      <div class="actions"><button class="btn btn-primary" id="dpSave" type="button">${icon('image')} ছবি সংরক্ষণ</button>${s.dev_photo ? `<button class="btn btn-danger" id="dpDel" type="button">${icon('trash')} ছবি সরান</button>` : ''}</div></div>`;
+  el.onchange = async (e) => {
+    const cb = e.target.closest('[data-feat]'); if (!cb) return;
+    const k = cb.dataset.feat, on = cb.checked;
+    try {
+      await API.saveSettings({ ['feat_' + k]: on ? '1' : '0' });
+      S.settings['feat_' + k] = on ? '1' : '0'; renderNav();
+      cb.closest('.feat-row').querySelector('small').textContent = on ? 'এখন সবার জন্য চালু' : 'এখন বন্ধ (শুধু অ্যাডমিন/ডেভেলপার দেখছে)';
+      toast(`${FEAT_BN[k]} ${on ? 'চালু' : 'বন্ধ'} করা হয়েছে।`, 'success');
+    } catch (er) { cb.checked = !on; toast(errMsg(er), 'error'); }
+  };
+  let packed = null;
+  const prev = $('#dpPrev', el), msg = $('#dpMsg', el);
+  $('#dpFile', el).addEventListener('change', async (e) => {
+    packed = null; prev.hidden = true; msg.textContent = ''; const f = e.target.files[0]; if (!f) return;
+    prev.hidden = false; prev.innerHTML = '<span class="spinner"></span> ছোট করা হচ্ছে…';
+    try { packed = await compressImage(f, { max: 600, targetKB: 60, minEdge: 420 }); prev.innerHTML = `<img src="${URL.createObjectURL(packed.blob)}" alt=""><p>${fmtSize(packed.before)} → <b>${fmtSize(packed.blob.size)}</b></p>`; }
+    catch (er) { prev.hidden = true; msg.textContent = errMsg(er); }
+  });
+  $('#dpSave', el).addEventListener('click', async (e) => {
+    if (!packed) { msg.textContent = 'আগে একটি ছবি বেছে নিন।'; return; }
+    const btn = e.currentTarget; setBusy(btn, true);
+    try {
+      const old = S.settings.dev_photo, path = 'site/developer-' + Date.now() + (packed.blob.type === 'image/webp' ? '.webp' : '.jpg');
+      await API.uploadMedia(path, packed.blob);
+      await API.saveSettings({ dev_photo: path }); S.settings.dev_photo = path;
+      if (old) API.removeMedia(old).catch(() => {});
+      toast('ডেভেলপারের ছবি সংরক্ষিত হয়েছে।', 'success'); tabFeatures(el);
+    } catch (er) { msg.textContent = errMsg(er); setBusy(btn, false); }
+  });
+  const del = $('#dpDel', el);
+  if (del) del.addEventListener('click', async () => {
+    try { const old = S.settings.dev_photo; await API.saveSettings({ dev_photo: '' }); S.settings.dev_photo = ''; API.removeMedia(old).catch(() => {}); toast('ছবি সরানো হয়েছে।', 'success'); tabFeatures(el); }
+    catch (er) { toast(errMsg(er), 'error'); }
+  });
+}
+
 async function tabSettings(el) {
   el.innerHTML = '<div class="skel" style="height:120px"></div>';
   const s = S.settings;
@@ -1347,6 +1719,122 @@ routes.donate = async (app, p, alive) => {
     : '<div class="empty glass"><b>এখনও কোনো ডোনেশন নম্বর যোগ করা হয়নি।</b></div>';
 };
 
+/* ---------------------------------------------------------------- কমিটি */
+routes.committee = async (app, p, alive) => {
+  app.innerHTML = `<section class="container"><h1 class="page-title">আমাদের কমিটি</h1>
+    <p class="muted" style="max-width:640px">যাঁরা সংগঠনকে এগিয়ে নিচ্ছেন — কে কোন পদে ও কোন দায়িত্বে আছেন।</p>
+    <div id="cmBody"><div class="skel" style="height:160px"></div></div></section>`;
+  let list = [];
+  try { list = await API.members(false); } catch (e) { if (alive()) $('#cmBody', app).innerHTML = `<div class="empty glass">${icon('alert')}<b>${esc(errMsg(e))}</b></div>`; return; }
+  if (!alive()) return;
+  if (!list.length) { $('#cmBody', app).innerHTML = `<div class="empty glass">${icon('users')}<b>এখনও কমিটির তথ্য যোগ করা হয়নি</b></div>`; return; }
+  $('#cmBody', app).innerHTML = CAT_ORDER.map((c) => {
+    const ms = list.filter((m) => m.category === c); if (!ms.length) return '';
+    return `<h2 class="sec-title">${CAT_BN[c]}</h2><div class="member-grid">${ms.map((m) => `<article class="member glass">${avatarHTML(m.photo, m.name, 'lg')}<b>${esc(m.name)}</b>${m.position ? `<span class="pos-tag">${esc(m.position)}</span>` : ''}</article>`).join('')}</div>`;
+  }).join('');
+};
+
+/* ---------------------------------------------------------------- গ্যালারি */
+routes.gallery = async (app, params, alive) => {
+  const one = params.get('post');
+  app.innerHTML = `<section class="container"><h1 class="page-title">কার্যক্রমের গ্যালারি</h1>
+    <p class="muted" style="max-width:640px">আমাদের কর্মসূচির ছবি ও মুহূর্ত। ছবি সবাই দেখতে পারেন; লাইক ও কমেন্ট করতে লগইন করা সদস্য হতে হবে।</p>
+    ${S.user ? '' : `<div class="note">${icon('user')}<span>লাইক ও কমেন্টের জন্য <a href="#/login"><b>লগইন</b></a> করুন অথবা <a href="#/register"><b>নিবন্ধন</b></a> করুন।</span></div>`}
+    ${one ? `<p style="margin-top:12px"><a class="btn btn-ghost btn-sm" href="#/gallery">${icon('image')} সব পোস্ট দেখুন</a></p>` : ''}
+    <div id="gFeed" class="g-feed"><div class="skel" style="height:340px"></div></div>
+    <div class="more-wrap"><button class="btn btn-ghost" id="gMore" type="button" hidden>আরও দেখুন</button></div></section>`;
+  const feed = $('#gFeed', app), more = $('#gMore', app);
+  const posts = new Map(); let last = null, done = false;
+  const authorLine = (g) => `${esc(g.author_name || S.settings.org_name)}`;
+  const card = (g) => `<article class="g-post glass" data-id="${esc(g.id)}">
+    <div class="g-head"><span class="g-logo"><img class="logo-light" src="assets/logo-mark.png" alt=""><img class="logo-dark" src="assets/logo-mark-dark.png" alt=""></span>
+      <div><b data-org-name>${esc(S.settings.org_name)}</b><small>${relPast(g.created_at)} · ${authorLine(g)}</small></div>
+      ${isAdminRole(S.role) ? `<button class="btn btn-danger btn-sm btn-icon g-del" data-act="del" type="button" aria-label="পোস্ট মুছুন">${icon('trash')}</button>` : ''}</div>
+    ${g.image ? `<div class="g-img"><img src="${esc(mediaUrl(g.image))}" alt="${esc((g.caption || 'কার্যক্রমের ছবি').slice(0, 80))}" loading="lazy" onerror="this.parentNode.classList.add('broken')"></div>` : '<div class="g-img broken"></div>'}
+    ${g.caption ? `<div class="g-cap">${paragraphs(g.caption)}</div>` : ''}
+    <div class="g-stat"><button class="g-likers" data-act="likers" type="button"><span class="n-like">${bn(g.like_count || 0)}</span> জন লাইক দিয়েছেন</button><span class="muted"><span class="n-cm">${bn(g.comment_count || 0)}</span> কমেন্ট</span></div>
+    <div class="g-actions">
+      <button class="btn btn-ghost g-like ${g.liked ? 'liked' : ''}" data-act="like" type="button">${icon('heart')} <span>লাইক</span></button>
+      <button class="btn btn-ghost" data-act="cm" type="button">${icon('chat')} কমেন্ট</button>
+      <button class="btn btn-ghost" data-act="share" type="button">${icon('share')} শেয়ার</button></div>
+    <div class="g-comments" hidden></div></article>`;
+  async function load() {
+    try {
+      const r = await API.feed({ before: last, limit: 6, post: one });
+      if (!alive()) return;
+      if (!posts.size && !r.length) { feed.innerHTML = `<div class="empty glass">${icon('image')}<b>এখনও কোনো ছবি যোগ করা হয়নি</b></div>`; return; }
+      if (!posts.size) feed.innerHTML = '';
+      r.forEach((g) => { posts.set(g.id, g); feed.insertAdjacentHTML('beforeend', card(g)); });
+      if (r.length) last = r[r.length - 1].created_at;
+      done = one || r.length < 6; more.hidden = !!done;
+    } catch (e) { if (alive()) feed.innerHTML = `<div class="empty glass">${icon('alert')}<b>${esc(errMsg(e))}</b></div>`; }
+  }
+  more.addEventListener('click', async () => { setBusy(more, true); await load(); setBusy(more, false, 'আরও দেখুন'); });
+
+  const needLogin = () => { toast('এটি করতে লগইন করা সদস্য হতে হবে।', 'warn'); };
+  const cmHTML = (c) => `<div class="g-cm" data-cid="${esc(c.id)}">${avatarHTML('', c.user_name, 'sm')}<div class="bub"><b>${esc(c.user_name)}</b> <small>${relPast(c.created_at)}</small><p>${esc(c.body)}</p>${S.user && (c.user_id === S.user.id || isAdminRole(S.role)) ? `<button class="link-btn" data-act="cdel" type="button">মুছুন</button>` : ''}</div></div>`;
+  async function openComments(el, g) {
+    const box = $('.g-comments', el);
+    if (!box.hidden) { box.hidden = true; return; }
+    box.hidden = false;
+    if (box.dataset.ready) return;
+    box.innerHTML = '<div class="skel" style="height:60px"></div>';
+    try {
+      const list = await API.comments(g.id);
+      box.innerHTML = `<div class="cm-list">${list.map(cmHTML).join('') || '<p class="muted cm-empty">এখনও কোনো কমেন্ট নেই।</p>'}</div>` +
+        (S.user ? `<form class="cm-form" novalidate><textarea maxlength="500" rows="1" placeholder="কমেন্ট লিখুন…" aria-label="কমেন্ট"></textarea><button class="btn btn-primary btn-sm" type="submit">${icon('arrow')} পাঠান</button></form>`
+          : `<div class="note">${icon('user')}<span>কমেন্ট করতে <a href="#/login"><b>লগইন</b></a> করুন।</span></div>`);
+      box.dataset.ready = '1';
+    } catch (e) { box.innerHTML = `<div class="note bad">${icon('alert')}<span>${esc(errMsg(e))}</span></div>`; }
+  }
+  feed.addEventListener('submit', async (e) => {
+    const f = e.target.closest('.cm-form'); if (!f) return;
+    e.preventDefault();
+    const el = f.closest('.g-post'), g = posts.get(el.dataset.id), ta = $('textarea', f), body = ta.value.trim();
+    if (!body) return;
+    const btn = $('button', f); setBusy(btn, true);
+    try {
+      const c = await API.addComment(g.id, body);
+      const list = $('.cm-list', el); $('.cm-empty', list) && $('.cm-empty', list).remove();
+      list.insertAdjacentHTML('beforeend', cmHTML(c)); ta.value = '';
+      g.comment_count = (g.comment_count || 0) + 1; $('.n-cm', el).textContent = bn(g.comment_count);
+    } catch (er) { toast(errMsg(er), 'error'); }
+    finally { setBusy(btn, false, `${icon('arrow')} পাঠান`); }
+  });
+  feed.addEventListener('click', async (e) => {
+    const b = e.target.closest('[data-act]'); if (!b) return;
+    const el = b.closest('.g-post'), g = posts.get(el.dataset.id), act = b.dataset.act;
+    try {
+      if (act === 'like') {
+        if (!S.user) return needLogin();
+        const r = await API.toggleLike(g.id);
+        g.liked = r.liked; g.like_count = Number(r.count);
+        b.classList.toggle('liked', g.liked); $('.n-like', el).textContent = bn(g.like_count);
+      } else if (act === 'likers') {
+        if (!S.user) return needLogin();
+        if (!g.like_count) return;
+        const names = await API.likers(g.id);
+        const sheet = openModal(`<h2>যাঁরা লাইক দিয়েছেন</h2><ul class="liker-list">${names.map((n) => `<li>${avatarHTML('', n, 'sm')}<span>${esc(n)}</span></li>`).join('') || '<li class="muted">কেউ নেই</li>'}</ul><div class="actions"><button class="btn btn-ghost" data-close type="button">বন্ধ করুন</button></div>`);
+        sheet.addEventListener('click', (ev) => { if (ev.target.closest('[data-close]')) closeModal(); });
+      } else if (act === 'cm') await openComments(el, g);
+      else if (act === 'share') {
+        const url = location.origin + location.pathname + '#/gallery?post=' + g.id;
+        if (navigator.share) { navigator.share({ title: S.settings.org_name, text: (g.caption || '').slice(0, 100), url }).catch(() => {}); }
+        else { try { await navigator.clipboard.writeText(url); toast('পোস্টের লিংক কপি হয়েছে।', 'success'); } catch { toast(url, 'info'); } }
+      } else if (act === 'del') {
+        if (!(await confirmBox('এই পোস্টটি (ছবি, লাইক ও কমেন্টসহ) মুছে ফেলা হবে। নিশ্চিত?', 'মুছুন'))) return;
+        await API.deletePost(g); posts.delete(g.id); el.remove(); toast('পোস্ট মুছে ফেলা হয়েছে।', 'success');
+      } else if (act === 'cdel') {
+        const row = b.closest('.g-cm');
+        if (!(await confirmBox('কমেন্টটি মুছে ফেলা হবে। নিশ্চিত?', 'মুছুন'))) return;
+        await API.deleteComment(row.dataset.cid); row.remove();
+        g.comment_count = Math.max(0, (g.comment_count || 1) - 1); $('.n-cm', el).textContent = bn(g.comment_count);
+      }
+    } catch (er) { toast(errMsg(er), 'error'); }
+  });
+  await load();
+};
+
 /* ---------------------------------------------------------------- আমাদের সম্পর্কে */
 function contactList(phone, email, fb, address) {
   const f = safeUrl(fb);
@@ -1374,7 +1862,7 @@ routes.about = async (app) => {
 routes.developer = async (app) => {
   const s = S.settings;
   app.innerHTML = `<section class="container narrow"><h1 class="page-title">ডেভেলপার পরিচিতি</h1>
-    <div class="dev-card glass"><div class="avatar">${esc((s.dev_name || '?').trim().charAt(0))}</div>
+    <div class="dev-card glass">${s.dev_photo ? avatarHTML(s.dev_photo, s.dev_name, 'xl') : `<div class="avatar">${esc((s.dev_name || '?').trim().charAt(0))}</div>`}
       <h2>${esc(s.dev_name)}</h2><span class="eyebrow" style="margin:0">${esc(s.dev_role)}</span>
       <p class="muted">${esc(s.dev_bio)}</p>
       <div style="width:100%;text-align:left">${contactList(s.dev_phone, s.dev_email, s.dev_facebook, '')}</div>
@@ -1449,8 +1937,8 @@ async function boot() {
   } else {
     await Promise.race([Promise.all([authDone, loadSettings]), cap]);
   }
-  authDone.then(() => { renderNav(); if (['dashboard', 'login', 'register'].includes(currentPath())) route(); });
-  loadSettings.then(() => { applySettings(); });
+  authDone.then(() => { renderNav(); if (['dashboard', 'login', 'register', 'developer', ...GATED].includes(currentPath())) route(); });
+  loadSettings.then(() => { applySettings(); renderNav(); if (GATED.includes(currentPath())) route(); });
   applySettings();
   renderNav();
   route();
