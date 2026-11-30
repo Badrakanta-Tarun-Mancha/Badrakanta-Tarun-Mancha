@@ -278,3 +278,18 @@ input:focus, select:focus, textarea:focus { outline: none; box-shadow: var(--sin
 .feat-row input { width: 22px; height: 22px; accent-color: var(--blood); flex: none; }
 .dev-photo-row { display: flex; gap: 16px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
 .dev-card .m-av.xl { margin-bottom: 12px; }
+
+/* মাল্টিপল আপলোড ও স্টোরেজ হিসাব */
+.up-items { display: grid; gap: 14px; margin: 8px 0 14px; }
+.up-item { display: flex; gap: 12px; align-items: flex-start; padding: 10px; border-radius: 20px; background: var(--surf); box-shadow: var(--raise-s); }
+.up-item img { width: 84px; height: 84px; object-fit: cover; border-radius: 14px; flex: none; box-shadow: var(--sink); }
+.up-meta { flex: 1; min-width: 0; display: grid; gap: 6px; }
+.up-meta small { color: var(--muted); }
+.up-meta textarea { min-height: 56px; }
+.use-row { margin: 16px 0 6px; display: grid; gap: 6px; }
+.use-row .between span { color: var(--muted); font-size: .9rem; }
+.meter { height: 14px; border-radius: 99px; background: var(--field); box-shadow: var(--sink); overflow: hidden; }
+.meter i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--teal), var(--teal-2)); }
+.meter.warn i { background: linear-gradient(90deg, #d9a23a, #f0c050); }
+.meter.bad i { background: linear-gradient(90deg, var(--blood-d), var(--blood)); }
+.use-split { font-size: .85rem; margin: -2px 0 10px; }
