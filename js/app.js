@@ -276,6 +276,7 @@ if (DEMO) ['gallery', 'committee', 'donate'].forEach((k) => { S.settings['feat_'
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => { const r = Math.random() * 16 | 0; return (c === 'x' ? r : (r & 3 | 8)).toString(16); }));
 const mediaUrl = (p) => !p ? '' : /^https?:/.test(p) ? p : String(CFG.SUPABASE_URL || '').replace(/\/$/, '') + '/storage/v1/object/public/media/' + String(p).split('/').map(encodeURIComponent).join('/');
+const fmtGB = (b) => b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(b >= 1e8 ? 0 : 1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB';
 const fmtSize = (b) => b >= 1048576 ? bn((b / 1048576).toFixed(1)) + ' MB' : bn(Math.max(1, Math.round(b / 1024))) + ' KB';
 
 /* ছবি আপলোডের আগেই ব্রাউজারে ছোট করা: মাপ কমে, কিন্তু চোখে প্রায় একই থাকে।
@@ -501,6 +502,12 @@ const API = {
     const { error } = await sb.from('posts').delete().eq('id', p.id);
     if (error) throw error;
     API.removeMedia(p.image).catch(() => {});
+  },
+  async storageUsage() {
+    if (DEMO) return { media_bytes: 148e6, media_files: 612, gallery_bytes: 139e6, members_bytes: 8e6, site_bytes: 1e6, db_bytes: 61e6 };
+    const { data, error } = await sb.rpc('storage_usage');
+    if (error) throw error;
+    return data || {};
   },
   async toggleLike(id) {
     if (DEMO) demoOnly();
@@ -1489,24 +1496,44 @@ async function tabNotices(el) {
 async function tabGallery(el) {
   el.innerHTML = `<form id="gForm" class="glass form-card" novalidate>
     <h2>নতুন পোস্ট</h2>
-    <p class="muted">ছবি বেছে নিলে নিজে থেকেই ছোট হয়ে যায় (চোখে প্রায় একই থাকে), তাই স্টোরেজ বাঁচে।</p>
-    <div class="field"><label for="g-file">ছবি</label><input id="g-file" type="file" accept="image/*"></div>
-    <div id="gPrev" class="up-prev" hidden></div>
-    <div class="field"><label for="g-cap">ক্যাপশন</label><textarea id="g-cap" maxlength="2000" placeholder="ছবির বিবরণ লিখুন"></textarea></div>
+    <p class="muted">একসাথে অনেক ছবি বাছাই করা যায় (একবারে সর্বোচ্চ ${bn(20)}টি)। প্রতিটি ছবি নিজে থেকেই ছোট হয়ে যায়, চোখে প্রায় একই থাকে, তাই স্টোরেজ বাঁচে। প্রতিটি ছবি আলাদা পোস্ট হবে।</p>
+    <div class="field"><label for="g-file">ছবি (একাধিক বাছাই করা যাবে)</label><input id="g-file" type="file" accept="image/*" multiple></div>
+    <div class="field" id="gAllWrap" hidden><label for="g-all">সব ছবির জন্য একই ক্যাপশন (ঐচ্ছিক)</label><textarea id="g-all" maxlength="2000" rows="2" placeholder="যে ছবির নিচে আলাদা ক্যাপশন লেখা নেই, সেগুলোতে এটি বসবে"></textarea></div>
+    <div id="gItems" class="up-items"></div>
+    <div id="gProg" class="muted" hidden></div>
     <p class="form-msg" id="gMsg" role="alert"></p>
-    <div class="actions"><button class="btn btn-primary" type="submit" id="gSave">${icon('image')} পোস্ট করুন</button></div></form>
+    <div class="actions"><button class="btn btn-primary" type="submit" id="gSave" disabled>${icon('image')} পোস্ট করুন</button></div></form>
     <div class="sec-block"><h2>সব পোস্ট</h2><div id="gList" class="row-list"><div class="skel" style="height:70px"></div></div></div>`;
-  let packed = null;
-  const prev = $('#gPrev', el), msg = $('#gMsg', el);
+  let items = []; /* { packed, caption, url } */
+  const wrap = $('#gItems', el), msg = $('#gMsg', el), save = $('#gSave', el), prog = $('#gProg', el);
+  const paint = () => {
+    wrap.innerHTML = items.map((it, i) => `<div class="up-item" data-i="${i}"><img src="${it.url}" alt="">
+      <div class="up-meta"><small>${fmtSize(it.packed.before)} → <b>${fmtSize(it.packed.blob.size)}</b> · ${bn(it.packed.w)}×${bn(it.packed.h)}</small>
+      <textarea maxlength="2000" rows="2" placeholder="এই ছবির ক্যাপশন (ঐচ্ছিক)" aria-label="ক্যাপশন">${esc(it.caption)}</textarea></div>
+      <button class="btn btn-danger btn-sm btn-icon" type="button" data-rm aria-label="সরান">${icon('x')}</button></div>`).join('');
+    $('#gAllWrap', el).hidden = items.length < 2;
+    save.disabled = !items.length;
+    const total = items.reduce((n, it) => n + it.packed.blob.size, 0);
+    save.innerHTML = `${icon('image')} ${items.length > 1 ? `${bn(items.length)}টি ছবি পোস্ট করুন (মোট ${fmtSize(total)})` : 'পোস্ট করুন'}`;
+  };
   $('#g-file', el).addEventListener('change', async (e) => {
-    packed = null; prev.hidden = true; msg.textContent = '';
-    const f = e.target.files[0]; if (!f) return;
-    prev.hidden = false; prev.innerHTML = '<span class="spinner"></span> ছবি ছোট করা হচ্ছে…';
-    try {
-      packed = await compressImage(f, { max: 1280, targetKB: 200 });
-      prev.innerHTML = `<img src="${URL.createObjectURL(packed.blob)}" alt="প্রিভিউ"><p>আসল: <b>${fmtSize(packed.before)}</b> → ছোট করা: <b>${fmtSize(packed.blob.size)}</b> (${bn(packed.w)}×${bn(packed.h)})</p>`;
-    } catch (er) { prev.hidden = true; msg.textContent = errMsg(er); }
+    msg.textContent = '';
+    const files = Array.from(e.target.files).slice(0, 20 - items.length);
+    if (e.target.files.length > files.length) msg.textContent = 'একবারে সর্বোচ্চ ২০টি ছবি নেওয়া যায়; বাকিগুলো বাদ গেছে।';
+    e.target.value = '';
+    let done = 0, bad = 0;
+    prog.hidden = false;
+    for (const f of files) {
+      prog.innerHTML = `<span class="spinner"></span> ছবি ছোট করা হচ্ছে… ${bn(++done)}/${bn(files.length)}`;
+      try { const packed = await compressImage(f, { max: 1280, targetKB: 200 }); items.push({ packed, caption: '', url: URL.createObjectURL(packed.blob) }); }
+      catch { bad++; }
+    }
+    prog.hidden = true;
+    if (bad) msg.textContent = `${bn(bad)}টি ফাইল ছবি হিসেবে খোলা যায়নি, সেগুলো বাদ দেওয়া হয়েছে।`;
+    paint();
   });
+  wrap.addEventListener('input', (e) => { const row = e.target.closest('.up-item'); if (row && e.target.tagName === 'TEXTAREA') items[Number(row.dataset.i)].caption = e.target.value; });
+  wrap.addEventListener('click', (e) => { const b = e.target.closest('[data-rm]'); if (!b) return; const i = Number(b.closest('.up-item').dataset.i); URL.revokeObjectURL(items[i].url); items.splice(i, 1); paint(); });
   const list = $('#gList', el);
   async function load() {
     try {
@@ -1521,13 +1548,21 @@ async function tabGallery(el) {
   }
   $('#gForm', el).addEventListener('submit', async (e) => {
     e.preventDefault(); msg.textContent = '';
-    if (!packed) { msg.textContent = 'আগে একটি ছবি বেছে নিন।'; return; }
-    const btn = $('#gSave', el); setBusy(btn, true);
-    try {
-      await API.createPost(packed.blob, $('#g-cap', el).value.trim());
-      packed = null; e.target.reset(); prev.hidden = true; toast('পোস্ট প্রকাশিত হয়েছে।', 'success'); load();
-    } catch (er) { msg.textContent = errMsg(er); }
-    finally { setBusy(btn, false, `${icon('image')} পোস্ট করুন`); }
+    if (!items.length) { msg.textContent = 'আগে অন্তত একটি ছবি বেছে নিন।'; return; }
+    const common = $('#g-all', el).value.trim();
+    setBusy(save, true);
+    const failed = []; let ok = 0;
+    /* পুরোনো ছবি আগে, নতুন শেষে — যাতে বাছাইয়ের ক্রম গ্যালারিতেও থাকে */
+    for (let i = items.length - 1; i >= 0; i--) {
+      prog.hidden = false; prog.innerHTML = `<span class="spinner"></span> আপলোড হচ্ছে… ${bn(items.length - i)}/${bn(items.length)}`;
+      const it = items[i];
+      try { await API.createPost(it.packed.blob, (it.caption || '').trim() || common); ok++; URL.revokeObjectURL(it.url); items.splice(i, 1); }
+      catch (er) { failed.push(errMsg(er)); }
+    }
+    prog.hidden = true; setBusy(save, false); paint();
+    if (ok) { toast(`${bn(ok)}টি পোস্ট প্রকাশিত হয়েছে।`, 'success'); load(); }
+    if (failed.length) msg.textContent = `${bn(failed.length)}টি আপলোড হয়নি (${failed[0]}) — ওগুলো তালিকায় রয়ে গেছে, আবার চেষ্টা করুন।`;
+    else $('#g-all', el).value = '';
   });
   list.addEventListener('click', async (e) => {
     const b = e.target.closest('[data-act="del"]'); if (!b) return;
@@ -1535,6 +1570,7 @@ async function tabGallery(el) {
     if (!(await confirmBox('এই পোস্টটি (ছবি, লাইক ও কমেন্টসহ) মুছে ফেলা হবে। নিশ্চিত?', 'মুছুন'))) return;
     try { await API.deletePost(g); toast('মুছে ফেলা হয়েছে।', 'success'); load(); } catch (er) { toast(errMsg(er), 'error'); }
   });
+  paint();
   load();
 }
 
@@ -1601,6 +1637,7 @@ async function tabFeatures(el) {
   el.innerHTML = `<div class="glass form-card"><h2>অংশ চালু / বন্ধ</h2>
     <p class="muted">বন্ধ থাকলে সাধারণ মানুষ মেনুতে অংশটি দেখে না, সরাসরি লিংকে গেলেও খোলে না — ডাটাবেসও তথ্য দেয় না। অ্যাডমিন ও ডেভেলপার বন্ধ অবস্থাতেও দেখে পরীক্ষা করে নিতে পারেন।</p>
     <div class="feat-list">${GATED.map((k) => `<label class="feat-row"><span><b>${FEAT_BN[k]}</b><small>${feat(k) ? 'এখন সবার জন্য চালু' : 'এখন বন্ধ (শুধু অ্যাডমিন/ডেভেলপার দেখছে)'}</small></span><input type="checkbox" data-feat="${k}" ${feat(k) ? 'checked' : ''}></label>`).join('')}</div></div>
+    <div class="glass form-card" style="margin-top:18px" id="stUse"><h2>স্টোরেজের হিসাব</h2><div class="skel" style="height:90px"></div></div>
     <div class="glass form-card" style="margin-top:18px"><h2>ডেভেলপারের ছবি</h2>
       <p class="muted">“ডেভেলপার পরিচিতি” পেজে দেখা যাবে।</p>
       <div class="dev-photo-row">${avatarHTML(s.dev_photo, s.dev_name, 'lg')}<div style="flex:1"><input type="file" id="dpFile" accept="image/*"><div class="up-prev" id="dpPrev" hidden></div></div></div>
@@ -1616,6 +1653,19 @@ async function tabFeatures(el) {
       toast(`${FEAT_BN[k]} ${on ? 'চালু' : 'বন্ধ'} করা হয়েছে।`, 'success');
     } catch (er) { cb.checked = !on; toast(errMsg(er), 'error'); }
   };
+  API.storageUsage().then((u) => {
+    const box = $('#stUse', el); if (!box) return;
+    const G = 1024 ** 3, MB = 1024 ** 2, imgCap = 1 * G, dbCap = 500 * MB;
+    const pct = (a, c) => Math.min(100, Math.round(a / c * 1000) / 10);
+    const row = (label, used, cap, extra) => { const p = pct(used, cap), cls = p >= 90 ? 'bad' : p >= 70 ? 'warn' : 'ok';
+      return `<div class="use-row"><div class="between"><b>${label}</b><span>${bn(fmtGB(used))} / ${bn(fmtGB(cap))} · ${bn(p)}%</span></div>
+      <div class="meter ${cls}" role="progressbar" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${Math.max(p, 1.5)}%"></i></div>
+      <small class="muted">ফাঁকা আছে: <b>${bn(fmtGB(Math.max(0, cap - used)))}</b>${extra ? ' · ' + extra : ''}</small></div>`; };
+    box.innerHTML = `<h2>স্টোরেজের হিসাব</h2><p class="muted">ফ্রি প্ল্যানের সীমা ধরে হিসাব (ছবি ১ GB, ডাটাবেস ৫০০ MB)। সংখ্যাগুলো আনুমানিক; সঠিক হিসাব Supabase-এর Usage পেজে পাবেন।</p>
+      ${row('ছবির স্টোরেজ', u.media_bytes || 0, imgCap, `${bn(u.media_files || 0)}টি ফাইল`)}
+      <div class="use-split muted">গ্যালারি ${bn(fmtGB(u.gallery_bytes || 0))} · কমিটি ${bn(fmtGB(u.members_bytes || 0))} · সাইট ${bn(fmtGB(u.site_bytes || 0))}</div>
+      ${row('ডাটাবেস (তথ্য)', u.db_bytes || 0, dbCap, 'রক্তদাতা, নোটিশ, কমেন্ট ইত্যাদি')}`;
+  }).catch((e) => { const box = $('#stUse', el); if (box) box.innerHTML = `<h2>স্টোরেজের হিসাব</h2><div class="note warn">${icon('alert')}<span>হিসাব আনা যায়নি: ${esc(errMsg(e))} (আপডেট ৬ SQL চালানো হয়েছে কি?)</span></div>`; });
   let packed = null;
   const prev = $('#dpPrev', el), msg = $('#dpMsg', el);
   $('#dpFile', el).addEventListener('change', async (e) => {
